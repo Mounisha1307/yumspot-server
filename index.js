@@ -1,6 +1,7 @@
 
 import http from "node:http";
 import { pathToFileURL } from "node:url";
+import { GoogleGenAI } from "@google/genai";
 
 const PORT = process.env.PORT || 5000;
 
@@ -9,6 +10,15 @@ const NOMINATIM =
 
 const RESTAURANT_API =
   "https://indiarestros.com/api/v1/restaurants";
+
+const SUPPORTED_LANGUAGES = [
+  "English",
+  "Telugu",
+  "Tamil",
+  "Hindi",
+  "Malayalam",
+  "Kannada"
+];
 
 class ApiError extends Error {
   constructor(status, message) {
@@ -19,11 +29,30 @@ class ApiError extends Error {
 
 const cache = new Map();
 
+// Read JSON request body
+async function readBody(req) {
+  let body = "";
+
+  for await (const chunk of req) {
+    body += chunk.toString();
+
+    if (body.length > 20000) {
+      throw new ApiError(413, "Message is too large.");
+    }
+  }
+
+  try {
+    return JSON.parse(body || "{}");
+  } catch {
+    throw new ApiError(400, "Invalid JSON body.");
+  }
+}
+
 async function getJSON(url) {
   const response = await fetch(url, {
     signal: AbortSignal.timeout(30000),
     headers: {
-      "User-Agent": "LavenFood/1.0 (student restaurant finder)",
+      "User-Agent": "YumSpot/1.0 (student restaurant finder)",
       "Accept": "application/json"
     }
   });
@@ -164,7 +193,7 @@ async function findPlaces(food, location, area) {
   );
 }
 
-// Main search
+// Main restaurant search
 async function search(food, location) {
   if (!food || !location) {
     throw new ApiError(
@@ -190,13 +219,62 @@ async function search(food, location) {
   };
 }
 
+// YumSpot multilingual AI assistant
+async function chatWithAI(message, language) {
+  if (!process.env.GEMINI_API_KEY) {
+    throw new ApiError(
+      500,
+      "AI service is not configured."
+    );
+  }
+
+  const ai = new GoogleGenAI({
+    apiKey: process.env.GEMINI_API_KEY
+  });
+
+  try {
+    const result = await ai.models.generateContent({
+      model: "gemini-3.8-flash",
+      contents: `
+You are YumSpot AI Food Assistant.
+
+Help users with:
+- Food recommendations
+- Food preferences
+- Cuisine suggestions
+- Ingredients and recipes
+- Budget-based food suggestions
+- Vegetarian and non-vegetarian options
+
+Always reply in ${language}.
+Use simple, friendly language.
+If the question is unrelated to food, politely guide the user back to food topics.
+
+User message: ${message}
+      `
+    });
+
+    return result.text ||
+      "Sorry, I couldn't generate a response.";
+  } catch (err) {
+    console.error("Gemini error:", err.message);
+
+    throw new ApiError(
+      502,
+      "AI is temporarily unavailable. Please try again."
+    );
+  }
+}
+
 // Create server
 function createServer() {
   return http.createServer(async (req, res) => {
     const send = (status, body) => {
       res.writeHead(status, {
         "Content-Type": "application/json; charset=utf-8",
-        "Access-Control-Allow-Origin": "*"
+        "Access-Control-Allow-Origin": "*",
+        "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+        "Access-Control-Allow-Headers": "Content-Type"
       });
 
       res.end(JSON.stringify(body));
@@ -211,11 +289,50 @@ function createServer() {
       if (req.method === "OPTIONS") {
         res.writeHead(204, {
           "Access-Control-Allow-Origin": "*",
-          "Access-Control-Allow-Methods": "GET, OPTIONS",
+          "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
           "Access-Control-Allow-Headers": "Content-Type"
         });
 
         return res.end();
+      }
+
+      // AI chat endpoint
+      if (
+        req.method === "POST" &&
+        url.pathname === "/api/chat"
+      ) {
+        const { message, language } = await readBody(req);
+
+        if (
+          typeof message !== "string" ||
+          !message.trim()
+        ) {
+          throw new ApiError(
+            400,
+            "Please enter a message."
+          );
+        }
+
+        if (message.length > 2000) {
+          throw new ApiError(
+            400,
+            "Please keep your message under 2000 characters."
+          );
+        }
+
+        if (!SUPPORTED_LANGUAGES.includes(language)) {
+          throw new ApiError(
+            400,
+            "Please select a supported language."
+          );
+        }
+
+        const reply = await chatWithAI(
+          message.trim(),
+          language
+        );
+
+        return send(200, { reply });
       }
 
       if (req.method !== "GET") {
@@ -254,7 +371,7 @@ function createServer() {
 
       if (url.pathname === "/") {
         return send(200, {
-          message: "LavenFood API is running!"
+          message: "YumSpot API is running!"
         });
       }
 
@@ -278,7 +395,7 @@ if (
 ) {
   createServer().listen(PORT, () => {
     console.log(
-      `LavenFood Free API on http://localhost:${PORT}`
+      `YumSpot API running on http://localhost:${PORT}`
     );
   });
 }
