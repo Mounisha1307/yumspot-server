@@ -2,14 +2,14 @@
 import http from "node:http";
 import { pathToFileURL } from "node:url";
 import { GoogleGenAI } from "@google/genai";
+import { MongoClient } from "mongodb";
+import bcrypt from "bcryptjs";
+import jwt from "jsonwebtoken";
 
 const PORT = process.env.PORT || 5000;
 
-const NOMINATIM =
-  "https://nominatim.openstreetmap.org/search";
-
-const RESTAURANT_API =
-  "https://indiarestros.com/api/v1/restaurants";
+const NOMINATIM = "https://nominatim.openstreetmap.org/search";
+const RESTAURANT_API = "https://indiarestros.com/api/v1/restaurants";
 
 const SUPPORTED_LANGUAGES = [
   "English",
@@ -28,6 +28,32 @@ class ApiError extends Error {
 }
 
 const cache = new Map();
+
+// MongoDB connection
+if (!process.env.MONGODB_URI) {
+  throw new Error("MONGODB_URI is missing.");
+}
+
+if (!process.env.JWT_SECRET) {
+  throw new Error("JWT_SECRET is missing.");
+}
+
+const mongoClient = new MongoClient(process.env.MONGODB_URI);
+let usersCollection;
+
+async function connectDB() {
+  await mongoClient.connect();
+
+  const database = mongoClient.db("yumspot");
+  usersCollection = database.collection("users");
+
+  await usersCollection.createIndex(
+    { email: 1 },
+    { unique: true }
+  );
+
+  console.log("MongoDB connected successfully!");
+}
 
 // Read JSON request body
 async function readBody(req) {
@@ -67,6 +93,89 @@ async function getJSON(url) {
   return response.json();
 }
 
+// User Signup
+async function signup(name, email, password) {
+  const normalizedEmail = email.trim().toLowerCase();
+
+  if (!name || !normalizedEmail || !password) {
+    throw new ApiError(400, "Please fill all fields.");
+  }
+
+  if (name.trim().length > 60) {
+    throw new ApiError(400, "Name is too long.");
+  }
+
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(normalizedEmail)) {
+    throw new ApiError(400, "Enter a valid email address.");
+  }
+
+  if (password.length < 8 || password.length > 128) {
+    throw new ApiError(
+      400,
+      "Password must contain 8 to 128 characters."
+    );
+  }
+
+  const existingUser = await usersCollection.findOne({
+    email: normalizedEmail
+  });
+
+  if (existingUser) {
+    throw new ApiError(409, "Email already registered.");
+  }
+
+  const hashedPassword = await bcrypt.hash(password, 10);
+
+  try {
+    await usersCollection.insertOne({
+      name: name.trim(),
+      email: normalizedEmail,
+      password: hashedPassword,
+      createdAt: new Date()
+    });
+  } catch (err) {
+    if (err.code === 11000) {
+      throw new ApiError(409, "Email already registered.");
+    }
+    throw err;
+  }
+
+  return {
+    message: "Account created successfully!"
+  };
+}
+
+// User Login
+async function login(email, password) {
+  const normalizedEmail = email.trim().toLowerCase();
+
+  const user = await usersCollection.findOne({
+    email: normalizedEmail
+  });
+
+  if (
+    !user ||
+    !(await bcrypt.compare(password, user.password))
+  ) {
+    throw new ApiError(401, "Invalid email or password.");
+  }
+
+  const token = jwt.sign(
+    { userId: user._id.toString() },
+    process.env.JWT_SECRET,
+    { expiresIn: "7d" }
+  );
+
+  return {
+    message: "Login successful!",
+    token,
+    user: {
+      name: user.name,
+      email: user.email
+    }
+  };
+}
+
 // Find location coordinates
 async function geocode(location) {
   const key = "geo:" + location.toLowerCase();
@@ -100,11 +209,10 @@ async function geocode(location) {
   };
 
   cache.set(key, result);
-
   return result;
 }
 
-// Calculate distance between two locations
+// Calculate distance
 function distance(a, b) {
   const rad = n => n * Math.PI / 180;
 
@@ -121,7 +229,7 @@ function distance(a, b) {
     Math.atan2(Math.sqrt(x), Math.sqrt(1 - x));
 }
 
-// Search restaurants using IndiaRestros API
+// Find restaurants
 async function findPlaces(food, location, area) {
   const params = new URLSearchParams({
     q: `${food} in ${location}`,
@@ -203,12 +311,7 @@ async function search(food, location) {
   }
 
   const area = await geocode(location);
-
-  const results = await findPlaces(
-    food,
-    location,
-    area
-  );
+  const results = await findPlaces(food, location, area);
 
   return {
     location: area.label,
@@ -234,7 +337,7 @@ async function chatWithAI(message, language) {
 
   try {
     const result = await ai.models.generateContent({
-      model:"gemini-3.5-flash-lite",
+      model: "gemini-3.5-flash-lite",
       contents: `
 You are YumSpot AI Food Assistant.
 
@@ -281,10 +384,7 @@ function createServer() {
     };
 
     try {
-      const url = new URL(
-        req.url,
-        "http://localhost"
-      );
+      const url = new URL(req.url, "http://localhost");
 
       if (req.method === "OPTIONS") {
         res.writeHead(204, {
@@ -292,11 +392,44 @@ function createServer() {
           "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
           "Access-Control-Allow-Headers": "Content-Type"
         });
-
         return res.end();
       }
 
-      // AI chat endpoint
+      // Signup API
+      if (
+        req.method === "POST" &&
+        url.pathname === "/api/signup"
+      ) {
+        const { name, email, password } = await readBody(req);
+
+        const result = await signup(name, email, password);
+        return send(201, result);
+      }
+
+      // Login API
+      if (
+        req.method === "POST" &&
+        url.pathname === "/api/login"
+      ) {
+        const { email, password } = await readBody(req);
+
+        if (
+          typeof email !== "string" ||
+          typeof password !== "string" ||
+          !email.trim() ||
+          !password
+        ) {
+          throw new ApiError(
+            400,
+            "Enter email and password."
+          );
+        }
+
+        const result = await login(email, password);
+        return send(200, result);
+      }
+
+      // AI chat API
       if (
         req.method === "POST" &&
         url.pathname === "/api/chat"
@@ -307,10 +440,7 @@ function createServer() {
           typeof message !== "string" ||
           !message.trim()
         ) {
-          throw new ApiError(
-            400,
-            "Please enter a message."
-          );
+          throw new ApiError(400, "Please enter a message.");
         }
 
         if (message.length > 2000) {
@@ -336,12 +466,10 @@ function createServer() {
       }
 
       if (req.method !== "GET") {
-        throw new ApiError(
-          405,
-          "Method not allowed."
-        );
+        throw new ApiError(405, "Method not allowed.");
       }
 
+      // Restaurant search API
       if (url.pathname === "/api/search") {
         const food = (
           url.searchParams.get("food") || ""
@@ -352,14 +480,11 @@ function createServer() {
         ).trim();
 
         const result = await search(food, location);
-
         return send(200, result);
       }
 
       if (url.pathname === "/api/autocomplete") {
-        return send(200, {
-          suggestions: []
-        });
+        return send(200, { suggestions: [] });
       }
 
       if (url.pathname === "/api/photo") {
@@ -389,13 +514,27 @@ function createServer() {
   });
 }
 
+// Start server after database connection
+async function startServer() {
+  try {
+    await connectDB();
+
+    const server = createServer();
+
+    server.listen(PORT, () => {
+      console.log(
+        `YumSpot API running on port ${PORT}`
+      );
+    });
+  } catch (err) {
+    console.error("Server startup failed:", err);
+    process.exit(1);
+  }
+}
+
 if (
   process.argv[1] &&
   import.meta.url === pathToFileURL(process.argv[1]).href
 ) {
-  createServer().listen(PORT, () => {
-    console.log(
-      `YumSpot API running on http://localhost:${PORT}`
-    );
-  });
+  startServer();
 }
