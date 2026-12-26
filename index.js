@@ -234,7 +234,7 @@ async function chatWithAI(message, language) {
 
   try {
     const result = await ai.models.generateContent({
-      model: "gemini-3.8-flash",
+      model:"gemini-3.5-flash-lite",
       contents: `
 You are YumSpot AI Food Assistant.
 
